@@ -5,6 +5,8 @@ const PORT = process.env.PORT || 24570;
 const LIMIT = 1 << 20;
 const MAX_PLAYERS = 8;
 const MAX_ROOMS = 200;
+const MAX_CLIENTS = 600;
+const MAX_RATE = 900;
 const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const rooms = new Map();
 const clients = new Set();
@@ -96,6 +98,7 @@ function control(client, text) {
 
 function relay(client, data) {
   if (!client.room || data.length < 4) return;
+  if (++client.count > MAX_RATE) return;
   const target = data.readInt32LE(0);
   const out = Buffer.from(data);
   out.writeInt32LE(client.id, 0);
@@ -130,7 +133,7 @@ function read(client, chunk) {
     const mask = b.subarray(at, at + 4);
     const data = Buffer.from(b.subarray(at + 4, at + 4 + n));
     for (let i = 0; i < n; i++) data[i] ^= mask[i & 3];
-    client.buffer = b.subarray(at + 4 + n);
+    client.buffer = b.length > at + 4 + n ? b.subarray(at + 4 + n) : Buffer.alloc(0);
     client.alive = true;
     if (opcode === 1) control(client, data.toString());
     else if (opcode === 2) relay(client, data);
@@ -141,16 +144,16 @@ function read(client, chunk) {
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-  res.end("ok " + rooms.size);
+  res.end("ok rooms " + rooms.size + " players " + clients.size);
 });
 
 server.on("upgrade", (req, socket, head) => {
   const key = req.headers["sec-websocket-key"];
-  if (!key) return socket.destroy();
+  if (!key || clients.size >= MAX_CLIENTS) return socket.destroy();
   const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
   socket.setNoDelay(true);
-  const client = { socket, buffer: Buffer.alloc(0), room: null, id: 0, alive: true };
+  const client = { socket, buffer: Buffer.alloc(0), room: null, id: 0, alive: true, count: 0, since: Date.now() };
   clients.add(client);
   socket.on("data", (chunk) => read(client, chunk));
   socket.on("error", () => drop(client));
@@ -160,12 +163,16 @@ server.on("upgrade", (req, socket, head) => {
 
 setInterval(() => {
   for (const client of clients) {
-    if (!client.alive) drop(client);
+    if (!client.alive || (!client.room && Date.now() - client.since > 60000)) drop(client);
     else {
       client.alive = false;
       send(client, 9, Buffer.alloc(0));
     }
   }
 }, 25000);
+
+setInterval(() => {
+  for (const client of clients) client.count = 0;
+}, 1000);
 
 server.listen(PORT, () => console.log("relay on " + PORT));
