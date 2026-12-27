@@ -6,7 +6,9 @@ const LIMIT = 1 << 20;
 const MAX_PLAYERS = 8;
 const MAX_ROOMS = 200;
 const MAX_CLIENTS = 600;
-const MAX_RATE = 900;
+const MAX_RATE = 5000;
+const PING_EVERY = 12000;
+const SILENCE_LIMIT = 90000;
 const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const rooms = new Map();
 const clients = new Set();
@@ -31,7 +33,7 @@ function frame(opcode, data) {
 
 function send(client, opcode, data) {
   if (client.socket.destroyed) return;
-  if (client.socket.writableLength > LIMIT * 4) return drop(client);
+  if (client.socket.writableLength > LIMIT * 16) return drop(client);
   client.socket.write(frame(opcode, data));
 }
 
@@ -111,6 +113,7 @@ function relay(client, data) {
 }
 
 function read(client, chunk) {
+  client.lastSeen = Date.now();
   client.buffer = Buffer.concat([client.buffer, chunk]);
   while (client.buffer.length >= 2 && clients.has(client)) {
     const b = client.buffer;
@@ -134,7 +137,6 @@ function read(client, chunk) {
     const data = Buffer.from(b.subarray(at + 4, at + 4 + n));
     for (let i = 0; i < n; i++) data[i] ^= mask[i & 3];
     client.buffer = b.length > at + 4 + n ? b.subarray(at + 4 + n) : Buffer.alloc(0);
-    client.alive = true;
     if (opcode === 1) control(client, data.toString());
     else if (opcode === 2) relay(client, data);
     else if (opcode === 8) return drop(client);
@@ -153,7 +155,7 @@ server.on("upgrade", (req, socket, head) => {
   const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
   socket.setNoDelay(true);
-  const client = { socket, buffer: Buffer.alloc(0), room: null, id: 0, alive: true, count: 0, since: Date.now() };
+  const client = { socket, buffer: Buffer.alloc(0), room: null, id: 0, lastSeen: Date.now(), count: 0, since: Date.now() };
   clients.add(client);
   socket.on("data", (chunk) => read(client, chunk));
   socket.on("error", () => drop(client));
@@ -163,13 +165,11 @@ server.on("upgrade", (req, socket, head) => {
 
 setInterval(() => {
   for (const client of clients) {
-    if (!client.alive || (!client.room && Date.now() - client.since > 60000)) drop(client);
-    else {
-      client.alive = false;
-      send(client, 9, Buffer.alloc(0));
-    }
+    const now = Date.now();
+    if (now - client.lastSeen > SILENCE_LIMIT || (!client.room && now - client.since > 60000)) drop(client);
+    else send(client, 9, Buffer.alloc(0));
   }
-}, 25000);
+}, PING_EVERY);
 
 setInterval(() => {
   for (const client of clients) client.count = 0;
